@@ -1,6 +1,84 @@
 import numpy as np
-from numpy.fft import fftn, ifftn
-import time 
+import time
+
+### the 256**3 transforms dominate the runtime and numpy's fft is single
+### threaded. scipy's pocketfft takes a <workers> argument and is roughly a
+### factor 20 faster on a many core machine, fall back if it is not available
+try:
+    import scipy.fft as _scipy_fft
+    def fftn( x):
+        return _scipy_fft.fftn( x, workers=-1)
+    def ifftn( x):
+        return _scipy_fft.ifftn( x, workers=-1)
+    FFT_BACKEND = 'scipy (multithreaded)'
+except ImportError:
+    from numpy.fft import fftn, ifftn
+    FFT_BACKEND = 'numpy (single threaded)'
+
+
+def hermitian_corner_indexing( resolution, N_c, half=True):
+    """
+    Index set (and weights) which restrict a flattened Fourier array to the
+    low frequency corners |k_i| <= N_c, optionally to one hermitian half of them.
+
+    The 2pcf in Fourier space P = conj(F)*F is real and *even*, P(-k) = P(k),
+    and so is every mode of a basis computed from such snapshots. Hence one of
+    the two halves is redundant and can be dropped, provided the remaining one
+    is weighted: for even arrays a, b
+
+        <a,b>_corners  ==  <w*a[mask], w*b[mask]>,   w = 1 on k=0, sqrt(2) else
+
+    i.e. the restriction is an *isometry*. That is the crucial point. Weighting
+    the basis with 2 and the snapshots with 1 also reproduces xi, but then
+    B.T @ B != I and every other operation of the reduced basis (norms,
+    residuals, and therefore the incremental svd in adjust_basis) is wrong.
+
+    The half is the lexicographic one: the first non vanishing component of k is
+    positive. In 2d that degenerates to a single cut, which is why a 2d-only
+    implementation does not generalise by adding an axis - in 3d the k_0 = 0
+    slab has to be halved again, and its k_0 = k_1 = 0 line a third time.
+
+    Parameters:
+    -----------
+    resolution: list of ints
+                resolution of the (unflattened) snapshots
+    N_c:        int
+                corner size, keeps the frequencies |k_i| <= N_c. Must satisfy
+                N_c < min(resolution)/2 so that the Nyquist frequency, which is
+                its own mirror image, is never part of the corners
+    half:       bool, default True
+                whether to reduce to one hermitian half
+    Returns:
+    --------
+    mask:       numpy 1d-array of bools, of length np.prod( resolution)
+                flat index mask, entry 0 (the 0 frequency) is always included
+    weights:    numpy 1d-array of floats, of length mask.sum()
+                1 for the 0 frequency, sqrt(2) for the rest (all 1 if half=False)
+    """
+    ndim = len( resolution)
+    if not N_c < min( resolution)/2:
+        raise ValueError( 'N_c=%d too large for resolution %s, the Nyquist '
+                          'frequency is its own mirror image' % (N_c, resolution) )
+    ### the corners, |k_i| <= N_c along every axis
+    corners = np.ones( resolution, dtype=bool)
+    for i in range( ndim):
+        indexing = ndim*[ slice( None)]
+        indexing[i] = slice( N_c+1, resolution[i]-N_c)
+        corners[ tuple( indexing)] = False
+    if not half:
+        mask = corners.flatten()
+        return mask, np.ones( mask.sum() )
+    ### lexicographic half: first non vanishing component of k positive
+    grids = np.meshgrid( *[np.fft.fftfreq( n)*n for n in resolution], indexing='ij')
+    keep = np.zeros( resolution, dtype=bool)
+    undecided = np.ones( resolution, dtype=bool)
+    for i in range( ndim):
+        keep |= undecided & (grids[i] > 0)
+        undecided &= (grids[i] == 0)
+    is_zero_frequency = undecided  #only k = 0 has all components == 0
+    mask = (corners & (keep | is_zero_frequency)).flatten()
+    weights = np.where( is_zero_frequency.flatten()[ mask], 1.0, np.sqrt( 2.0))
+    return mask, weights
 
 class ReducedBasis():
     """
@@ -110,10 +188,10 @@ class ReducedBasis():
                                  np.hstack( (C_oldnew.T,             C_new) )) )
             C_star = 0.5* (C_star.T + C_star)
             Theta, V_star = np.linalg.eig(C_star)
-            Theta =  np.maximum( 0, Theta)**(0.5).real 
+            Theta =  (np.maximum( 0, Theta.real)**0.5)
             permutation = Theta.argsort()[::-1]
             Theta = Theta[permutation]
-            V_star = V_star[:,permutation]
+            V_star = V_star[:,permutation].real
 
         #compute the truncation limit
         added_info = np.linalg.norm( delta_S, 'fro')**2
@@ -143,10 +221,10 @@ class ReducedBasis():
         C_s = S_residual.T @ S_residual
         C_s = 0.5* (C_s.T + C_s)
         Theta, V = np.linalg.eig(C_s)
-        Theta = np.maximum( 0, Theta)**(0.5).real
-        permutation = Theta.argsort()[::-1] 
+        Theta = (np.maximum( 0, Theta.real)**0.5)
+        permutation = Theta.argsort()[::-1]
         Theta = Theta[permutation]
-        V = V[permutation] 
+        V = V[:,permutation].real  #columns are the eigenvectors, not rows
         # Compute the truncation limit
         sum_eig = np.linalg.norm( delta_S, 'fro')**2
         for N in range( delta_S.shape[1], -1, -1): #revert the range and loop until 1
@@ -235,22 +313,34 @@ class ReducedBasis():
         return self.B.T[:n_xi] @ pcf
 
     def mean_projection_error( self, pcf, n_xi=None):
+        """
+        Relative projection error of <pcf> onto the current basis.
+        NOTE the max( 0, .) below: if the basis represents the snapshot down to
+        machine precision, ||xi||^2/||S||^2 comes out as 1+O(1e-16) and the bare
+        expression returns NaN. NaN then silently passes every "< allowed_pdelta"
+        test as False, i.e. it is counted as converged, which used to terminate
+        the enrichment loop with a bogus 'converged' message.
+        """
         xi = self.get_xi( pcf, n_xi=n_xi )
         if pcf.ndim == 1:
-            pcf = pcf[None] 
+            pcf = pcf[None]
             xi = xi[None]#implying xi is a 1 vector too
         data_norm = np.linalg.norm( pcf,'fro')**2 #just ad ann axis that it always goes through
-        p_delta = (1.0- (np.linalg.norm( xi, 'fro')**2 / data_norm) )**0.5
+        p_delta = max( 0.0, 1.0- (np.linalg.norm( xi, 'fro')**2 / data_norm) )**0.5
         return p_delta
 
 
     def reorthogonalize_B( self, tolerance=10**-9):
         """
-        Reorthogonalizes the reduced basis self.B 
+        Reorthogonalizes the reduced basis self.B
         if B.T @ B = np.eye() is vialoted by a certain treshold
+        Note that this recombines the modes, i.e. afterwards they are no longer
+        the singular vectors and self.Theta does not belong to them anymore.
         """
         ortho = self.B.T @ self.B
-        deviation = sum( abs( np.diag(ortho) -1) )
+        #the diagonal alone is blind to loss of orthogonality between the modes,
+        #which is exactly what the incremental update produces
+        deviation = np.abs( ortho - np.eye( ortho.shape[0])).max()
         if deviation > tolerance:
             Lower = np.linalg.cholesky( ortho)
             self.B = self.B @ np.linalg.inv( Lower).T
@@ -307,28 +397,34 @@ class ReducedBasis():
         update the tracking variables defined by "initialize_tracking_variables()
         every manually given tracking variable is optional
         pdelta:     float, default None
-                    if not given, it attempts to compute it on the original snapshots
-                    as percentage value
+                    relative projection error on the original snapshots, *as a
+                    fraction*, not in percent. If not given it is computed here
         printout:   bool, default True
                     whether or not the data should be printed at call
         **tracked:  kwargs,
-                    which other variables to track while training. Will store them in 
+                    which other variables to track while training. Will store them in
                     self.tracked_variables[ key] = [value1, value2,...]
-        additional input: 
+                    Every list is kept at length self.n_updates, padded with nan
+                    where a variable was not passed, so that all tracked
+                    quantities can be plotted against each other and against
+                    self.N_em without an off by one
+        additional input:
         reorthogonalize - if a reorthogonalization is to be carried out with the "update_tracking_variables" call
         """
         if reorthogonalize == True:
             self.n_reortho.append( self.reorthogonalize_B() )
-        for key, value in tracked.items():
-            if key not in self.tracked_variables:
-                self.tracked_variables[key] = [value]
-            else:
-                self.tracked_variables[key].append( value)
         self.n_updates += 1
+        for key in set( self.tracked_variables) | set( tracked):
+            #back fill keys which only show up later, pad the ones missing now
+            values = self.tracked_variables.setdefault( key, (self.n_updates-1)*[np.nan] )
+            values.append( tracked.get( key, np.nan) )
         self.iteration_time.append( time.time() - self.iteration_time[-1] )
         self.N_em.append( self.B.shape[1] )
         if not isinstance( pdelta, float) and self.s_orig is not None:
-            pdelta = 100*self.mean_projection_error( self.s_orig )
+            #as a fraction, like every pdelta passed in from outside. This used
+            #to be stored in percent, which made the first entry of
+            #pdelta_S_orig inconsistent with all the following ones
+            pdelta = self.mean_projection_error( self.s_orig )
         self.pdelta_S_orig.append( pdelta )
         self.n_over.append( n_over )
         self.n_under.append( n_under )
@@ -348,133 +444,202 @@ class FourierBasis(ReducedBasis):
     compuptational speedup and storage efficiency
     Tracks one more variable for debugging purposes
     """
-    def __init__( self, computation_method='svd', *args, **kwargs): 
+    def __init__( self, computation_method='svd', *args, **kwargs):
         #explicitely writing an init method seems better (using the super method)
         super().__init__( computation_method, *args, **kwargs)
         self.corner_indexing = slice( None)
+        self.corner_weights = None
+        self.N_c = None
+        self.truncation_energy_loss = 0.0
         self.is_shrunk = 0
 
-    def corner_truncation( self, tol=0.01, inspected_mode=-1, shrink_basis=False):
-        """ 
-        Truncate all eigenmodes of the Fourier basis to the corners using
-        a constant size over all eigenmodes. The size is determined by the
-        error introduced in 'inspected_mode'.
-        If the method is called a second time with <shrink_basis=True>, the 
-        basis can be further shrunk while not introducing further errors 
-        using hermitian symmetries.  If that is conducted, the norm and 
-        orthonormality of the basis will not be ensured, though the 
-        behaviour on projection remains identical, but for a full
-        back-projection and norm computation the basis has to be
-        divided by a factor 2**0.5, except for the ndim*[0] frequency
+    ############################################
+    ### Fourier (corner) truncation of the data
+    def set_corner_size( self, N_c, half=True):
+        """
+        Fix the corner size *before* the basis is computed, so that the
+        snapshots are truncated at the source and everything downstream
+        (svd, enrichment, projection) happens in the small space.
+        This is the recommended way of using this class in 3d: the basis is
+        then orthonormal in the truncated space by construction and the
+        incremental update in adjust_basis stays exact.
+        Parameters:
+        -----------
+        N_c:    int
+                corner size, keeps the frequencies |k_i| <= N_c
+        half:   bool, default True
+                whether to additionally reduce to one hermitian half
+        """
+        self.N_c = N_c
+        self.corner_indexing, self.corner_weights = hermitian_corner_indexing(
+                self.resolution, N_c, half=half)
+        self.is_shrunk = 2 if half else 1
+        return self.corner_indexing.sum()
+
+    def estimate_corner_size( self, images, tol=0.01, half=True, scale=True):
+        """
+        Choose the corner size from the spectrum of a few snapshots instead of
+        from an already computed basis. Returns the smallest N_c for which the
+        snapshot energy outside of the corners is below <tol>, i.e.
+
+            sqrt( sum_{|k_i| > N_c} S(k)^2 / sum_k S(k)^2 ) < tol
+
+        <tol> is therefore a lower bound for the projection error that any basis
+        living on these corners can reach; pick it well below allowed_pdelta.
+        Sets the corner size on self and returns (N_c, realised relative loss).
+        Parameters:
+        -----------
+        images: numpy 2d-array of shape (prod(resolution), n_s)
+                a handful of flattened images, 10-20 are plenty
+        tol:    float, default 0.01
+                tolerated relative loss of snapshot energy
+        half:   bool, default True
+                whether to additionally reduce to one hermitian half
+        """
+        ndim = len( self.resolution)
+        was_shrunk, self.is_shrunk = self.is_shrunk, 0  #accumulate at full size
+        energy = np.zeros( self.resolution)
+        for i in range( images.shape[-1]):
+            snapshot = self.correlation_function( images[:,i:i+1], scale=scale)
+            energy += snapshot.reshape( self.resolution)**2
+        self.is_shrunk = was_shrunk
+        total = energy.sum()
+        ## cumulative energy inside the corners, walking N_c outwards
+        loss = 1.0
+        for N_c in range( 1, min( self.resolution)//2):
+            inside = np.ones( self.resolution, dtype=bool)
+            for i in range( ndim):
+                indexing = ndim*[ slice( None)]
+                indexing[i] = slice( N_c+1, self.resolution[i]-N_c)
+                inside[ tuple( indexing)] = False
+            loss = max( 0.0, 1 - energy[ inside].sum()/total)**0.5
+            if loss < tol:
+                break
+        else:
+            print( 'WARNING: corners of the maximum size N_c=%d still discard %.4f '
+                   'of the snapshot energy, requested was %.4f' % (N_c, loss, tol) )
+        self.truncation_energy_loss = loss
+        self.set_corner_size( N_c, half=half)
+        return N_c, loss
+
+    def restrict( self, S):
+        """
+        Restrict full resolution, flattened Fourier data to the current corner
+        indexing, including the hermitian weights. Use this instead of indexing
+        with self.corner_indexing by hand - the weights are what makes the
+        restriction norm preserving.
+        Parameters:
+        -----------
+        S:  numpy nd-array of shape (prod(resolution),) or (prod(resolution), n_s)
+        Returns:
+        --------
+        S:  the same data restricted to the corners, unchanged if not shrunk
+        """
+        if not self.is_shrunk:
+            return S
+        S = S[ self.corner_indexing]
+        if self.corner_weights is None:
+            return S
+        return S * (self.corner_weights if S.ndim == 1 else self.corner_weights[:,None])
+
+    def corner_truncation( self, tol=0.01, inspected_mode=-1, shrink_basis=True, half=True):
+        """
+        Truncate an *already computed* basis to the low frequency corners, with
+        the corner size determined by the error introduced in <inspected_mode>.
+        Prefer set_corner_size()/estimate_corner_size() before the basis
+        computation: restricting an existing basis leaves B.T @ B != I (the
+        discarded tails are small but not zero), and adjust_basis amplifies that
+        defect multiplicatively with every enrichment step until the basis
+        diverges. If you do use this, reorthogonalize afterwards and keep
+        reorthogonalizing after every update.
         Parameters:
         -----------
         tol:            float, default 0.01
-                        Maximum amount of "information" discarded
+                        maximum relative amount of mode energy discarded
         inspected_mode: int, default -1
-                        which eigenmode to consider for Fourier truncation
-                        assuming increasingly higher frequencies, 
-                        higher modes require a larger corner
-        shrink_basis:   bool, default False
-                        whether or not to shrink the actual basis
+                        which eigenmode to size the corners on. Assuming
+                        increasingly higher frequencies, the last one is the
+                        most demanding
+        shrink_basis:   bool, default True
+                        whether to actually shrink self.B, or only zero the
+                        entries outside of the corners
+        half:           bool, default True
+                        whether to additionally reduce to one hermitian half
         """
-        if self.B.shape[1] < inspected_mode:
+        if self.is_shrunk:
+            raise RuntimeError( 'basis is already truncated (is_shrunk=%d)' % self.is_shrunk)
+        ndim = len( self.resolution)
+        if not -self.B.shape[1] <= inspected_mode < self.B.shape[1]:
             inspected_mode = -1
-        ndim = len( self.resolution )
-        if self.is_shrunk == 0:
-            reference_mode = self.B[:,inspected_mode].reshape( self.resolution)
-            info_last = np.linalg.norm( reference_mode, 'fro' )
-            for N_c in range( 1, min(self.resolution)//2 -1):
-                truncated_mode = reference_mode.copy().reshape( self.resolution)
-                for i in range( ndim ):  
-                    indexing = ndim*[slice(None)]
-                    #always consider 0 frequency for norm consideration
-                    indexing[i] = slice( N_c +1, self.resolution[i]-N_c) 
-                    truncated_mode[ tuple( indexing) ] = 0
-                diff = np.linalg.norm( reference_mode, 'fro') - np.linalg.norm( truncated_mode, 'fro') 
-                #diff = np.linalg.norm( reference_mode - truncated_mode, 'fro')
-                rel_error = diff /info_last
-                if rel_error < tol:
-                    break
-            self.N_c = N_c
-        ### post processing, apply the found corner size to the BR
-        if not shrink_basis:
-            truncated_mode = truncated_mode.flatten()
-            self.B[ truncated_mode == 0] = 0
-            self.corner_indexing = truncated_mode != 0
-        elif self.is_shrunk == 0: #shrink the basis to the reduced size
-            truncated_mode = truncated_mode.flatten()
-            self.corner_indexing = truncated_mode != 0
-            self.B = self.B[ self.corner_indexing] 
-            self.is_shrunk = 1
-        ## was already shrunk to 4 corners, shrink further to 2 + symmetries
-        elif self.is_shrunk == 1: 
-            # basis is already shrunk to four corners and shall be
-            # shrinked to two
-            N_c = self.N_c
-            if self.B.shape[0] != (2*N_c+1)**2:
-                further_truncation = np.zeros( ndim*[2*N_c+1] ).flatten()
-                further_truncation[ 1:] = self.B[:,inspected_mode].copy()
-                further_truncation = further_truncation.reshape( ndim*[2*N_c + 1] )
-            else:
-                further_truncation = self.B[:,inspected_mode].reshape( ndim*[2*N_c + 1] ).copy()
-            full_truncation = np.ones( self.resolution )
-            further_truncation[ N_c+1:] = 0 #flipped parts
-            full_truncation[ N_c+1:] = 0 #flipped parts
-            corner_index = ndim*( slice(N_c+1, None),)
-            full_truncation[ corner_index] = full_truncation[ corner_index] #put it in the corner for the actual values
+        reference_mode = self.B[:,inspected_mode].reshape( self.resolution)
+        ## note: norm( ref) - norm( truncated) measures the *square* of the
+        ## discarded fraction (~e**2/2) and is far too optimistic, the discarded
+        ## part itself is what has to be compared
+        info_last = np.linalg.norm( reference_mode)
+        for N_c in range( 1, min( self.resolution)//2):
+            truncated_mode = reference_mode.copy()
             for i in range( ndim):
-                ## shrink to corners
-                indexing = ndim* [slice( None)]
-                indexing[i] = slice( N_c+1, -N_c )
-                full_truncation[ tuple(indexing)] = 0
-                ## filter out 0 frequencies
-                indexing = ndim*[slice( N_c+1, None ) ]
-                indexing[i] = 0
-                full_truncation[ tuple( indexing) ] = 0 #0 frequency on opposite side
-                further_truncation[ tuple( indexing) ] = 0 #0 frequency on opposite side
-            further_truncation = further_truncation.flatten() != 0 #applied to already small RB
-            self.corner_indexing = full_truncation.flatten() != 0 #from full resolution to compact
-            try:
-                self.B = 2*self.B[ further_truncation] 
-            except:
-                self.B = 2*self.B[ further_truncation[1:]] #0000 frequency was 0
-            self.B[0] /= 2
-            self.is_shrunk = 2
+                indexing = ndim*[ slice( None)]
+                #always keep the 0 frequency
+                indexing[i] = slice( N_c+1, self.resolution[i]-N_c)
+                truncated_mode[ tuple( indexing)] = 0
+            rel_error = np.linalg.norm( reference_mode - truncated_mode) /info_last
+            if rel_error < tol:
+                break
+        self.truncation_energy_loss = rel_error
+        if not shrink_basis:
+            ## keep the full size, only zero what is outside of the corners
+            mask, _ = hermitian_corner_indexing( self.resolution, N_c, half=False)
+            self.B[ ~mask] = 0
+            self.N_c = N_c
+            self.corner_indexing = mask
+            self.corner_weights = None
+            return N_c
+        self.set_corner_size( N_c, half=half)
+        self.B = self.restrict( self.B)
+        if self.s_orig is not None:
+            self.s_orig = None  #stored at full resolution, no longer compatible
+        return N_c
 
 
 
     #####################################
     ### functionalities with return value 
-    def correlation_function( self, images, scale=True, shrink_pcf=False):
+    def correlation_function( self, images, scale=True):
         """
         Compute the 2pcf of the flattened image arrays and (optional) scale
         them with the same scheme used for the reduced basis
         Assumes row wise arranged flattened data which is reshaped to
         the original resolution (stored in self)
+        If a corner size has been set, every snapshot is restricted to the
+        corners right after its fft, i.e. the full resolution snapshot matrix
+        is never allocated - only one image at a time.
         Parameters:
         -----------
         images: numpy nd-array of shape np.prod( self.resolution), n_s
                 flattened and row wise arranged image data
         scale:  bool, default True
-                whether the basis related scaling should be applied 
+                whether the basis related scaling should be applied
         Returns:
         --------
         pcf_four:   numpy nd_array
-                    column wise arranged 2pcf in Fourier space
+                    column wise arranged 2pcf in Fourier space, restricted to
+                    the corners (and weighted) if a corner size has been set
         """
+        images = images if images.ndim > 1 else images[:,None]
         n_s = images.shape[-1]
-        if self.is_shrunk and shrink_pcf:
-            pcf_four = np.zeros( ( self.B.shape[0], n_s), dtype=float )
-        else:
-            pcf_four = np.zeros( images.shape, dtype=float )
+        n_rows = self.corner_indexing.sum() if self.is_shrunk else images.shape[0]
+        pcf_four = np.zeros( (n_rows, n_s), dtype=float )
         for i in range(n_s):
             sample_pcf_four = fftn( images[:,i].reshape( self.resolution) ).flatten()
-            if self.is_shrunk and shrink_pcf:
-                sample_pcf_four = sample_pcf_four[self.corner_indexing] 
+            if self.is_shrunk:
+                sample_pcf_four = sample_pcf_four[ self.corner_indexing]
             sample_pcf_four = np.conj(sample_pcf_four) * sample_pcf_four  #real up to roundoff errors
             pcf_four[:,i] = sample_pcf_four.real
         if scale:
-            pcf_four = self.scale_snapshots( pcf_four)
+            pcf_four = self.scale_snapshots( pcf_four)  #before the weights, row 0 is the 0 frequency
+        if self.is_shrunk and self.corner_weights is not None:
+            pcf_four = pcf_four * self.corner_weights[:,None]
         return pcf_four
 
 
@@ -497,6 +662,11 @@ class FourierBasis(ReducedBasis):
                     sample wise shifted (and scaled) snapshots
         """
         vol = pcf_four[0,:]**0.5
+        if np.any( vol == 0):
+            #the 0 frequency carries the volume fraction and is zeroed below, so
+            #this means the snapshots have been scaled once already
+            raise ValueError( 'snapshots have a vanishing 0 frequency, they were '
+                              'most likely passed through correlation_function twice')
         pcf_four[0,:] = 0 #zero mean snapshot
         if self.scaling == 'max1': #every corner has value 1
             pcf_four = pcf_four /( vol -vol**2 )
@@ -507,12 +677,22 @@ class FourierBasis(ReducedBasis):
     
     def get_xi( self, pcf, n_xi=None):
         """
-        compute the reduced coefficients given the current basis
+        compute the reduced coefficients given the current basis.
+        Accepts snapshots either already restricted to the corners or at full
+        resolution, in which case they are restricted here.
         """
-        try:
-            return self.B[:,:n_xi].T @ pcf #pcf and rb same size
-        except:
-            return self.B.T[:n_xi] @ pcf[ self.corner_indexing] #pcf has to be shrunk
+        if pcf.shape[0] != self.B.shape[0]:
+            pcf = self.restrict( pcf)
+        return self.B[:,:n_xi].T @ pcf
+
+    def total_projection_error( self, pcf, n_xi=None):
+        """
+        Projection error of the *untruncated* data, i.e. the error inside the
+        corners combined with the energy that the corner truncation discarded.
+        The two contributions are orthogonal, so they add in squares.
+        """
+        inside = self.mean_projection_error( pcf, n_xi=n_xi)
+        return (inside**2 + self.truncation_energy_loss**2)**0.5
 
     def initialize_tracking_variables( self):
         """
@@ -524,12 +704,10 @@ class FourierBasis(ReducedBasis):
         self.N_corner = []
 
 
-    #def update_tracking_variables( self, *args, **kwargs):
-    #    """
-    #    see the parent method for reference, simply tracks also the
-    #    size in the Fourier truncation if that has been implemented
-    #    """
-    #    super().update_tracking_variables( *args, **kwargs)
-    #    if self.corner_indexing != slice( None):
-    #        nonzeros = round( np.sum( self.B[:,0].flatten() !=0) /4)**0.5
-    #        self.N_corner.append( nonzeros)
+    def update_tracking_variables( self, *args, **kwargs):
+        """
+        see the parent method for reference, simply tracks also the
+        size in the Fourier truncation if that has been implemented
+        """
+        super().update_tracking_variables( *args, **kwargs)
+        self.N_corner.append( self.B.shape[0] if self.is_shrunk else None)
