@@ -5,6 +5,9 @@ backup
 deprecrated_codes/
 **/__pycache__/
 **/test*
+other_functions.py
+hdf5/get_data.py
+online_modules/
 
 *.swp
 *.bak
