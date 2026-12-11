@@ -110,11 +110,13 @@ class DarusLoader(H5Loader):
   # only load in xi features and kappa (does not have to invoke a new object instance)
   data_loader.load_features( xi=20)
   data_lodaer.load_images( False)
+  # plane strain stiffness instead of kappa, mandel 6-vector [C11, C22, C33, C12, C13, C23], load_targets( True, 'matrix') for (n,3,3)
+  images, tangent_moduli = DarusLoader( data_path='~/dataverse/', inclusion_type='circle', problem='mech')[:n_samples]
   data_loader.set_inclusion( 'both' )
   kappa, features = data_loader[ 50: 50+n_samples] #NOTE: here we get 2*n_samples samples 
   #alternating circle/rectangle datasamples, i.e. 2 samples per dset_nr
   """
-  def __init__( self, data_path='/scratch/lissner/dataverse/', inclusion_type='both', **load):
+  def __init__( self, data_path='/scratch/lissner/dataverse/', inclusion_type='both', problem='heat', **load):
     """
     Initialize all path dependencies and specify default return values.
     Parameters:
@@ -127,6 +129,8 @@ class DarusLoader(H5Loader):
                     'circle', 'rectangle' or 'mix/both'
                     Note that when choosing 'both' the indexing returns
                     twice as many samples as indexed (2*n_dataset)
+    problem:        str, default 'heat'
+                    which targets to load, 'heat' or 'mech'
     **load          kwargs with default arguments
                     what data to load
     load_images:    bool, default True
@@ -134,10 +138,13 @@ class DarusLoader(H5Loader):
     load_features   bool, default False
     """
     ##input preprocessing
+    if problem not in ['heat', 'mech']:
+        raise Exception( 'problem has to be "heat" or "mech", got "{}"'.format( problem) )
+    self.problem = problem
     load_images = load.pop('load_images', True)
     load_targets = load.pop('load_targets', True)
     load_features = load.pop('load_features', False)
-    h5_fname = '2d_microstructures.h5'
+    h5_fname = load.pop('filename', '2d_microstructures.h5')
     if data_path[-3:] == '.h5' or data_path[-5:] == '.hdf5':
         h5_fname = ''
     if data_path[-1] != '/':
@@ -165,6 +172,8 @@ class DarusLoader(H5Loader):
     image_path   = '{}_inclusions/image_data/' #+dset_{}
     feature_path = '{}_inclusions/features/' #+xi or phi{0-9} +dset_{}
     target_path  = '{}_inclusions/effective_properties/heat_conductivity/' #+dset_{}
+    if self.problem == 'mech':
+        target_path = '{}_inclusions/effective_properties/tangent_moduli'  #stacked, (15000,3,3)
     if 'circ' in inclusion_type:
         inclusions  = ['circle']
         self.n_incl = 1
@@ -192,8 +201,19 @@ class DarusLoader(H5Loader):
     self.image_switch = switch
   
   def load_targets( self, switch=False, formatting='mandel'):
-    """ formatting: choose between 'array/matrix', 'voigt', 'mandel' """
+    """
+    formatting: choose between 'array/matrix', 'voigt', 'mandel'
+    problem 'mech': 'mandel' gives the 6-vector [C11, C22, C33, C12, C13, C23], 'array/matrix' the 3x3 mandel matrix
+    """
     self.target_switch = switch
+    if self.problem == 'mech':
+        if formatting.lower() in ['array', 'matrix']:
+            self.target_format = lambda x: x
+            self.target_shape  = (3,3)
+        else:
+            self.target_format = lambda x: x[[0,1,2,0,0,1], [0,1,2,1,2,2]]
+            self.target_shape  = (6,)
+        return
     if formatting.lower() == 'mandel':
         self.target_format = lambda x: np.array( [x[0,0], x[1,1], 2**0.5 *x[0,1] ])
         self.target_shape  = (3,)
@@ -262,7 +282,10 @@ class DarusLoader(H5Loader):
     """ get the requested dataset number, idx is an int"""
     targets = np.zeros( (self.n_incl, *self.target_shape ))
     for i in range( self.n_incl):
-        targets[i] = self.target_format( self.h5file[ self.target_path[i] + self.dset.format( idx) ] )
+        if self.problem == 'mech':
+            targets[i] = self.target_format( self.h5file[ self.target_path[i] ][idx] )
+        else:
+            targets[i] = self.target_format( self.h5file[ self.target_path[i] + self.dset.format( idx) ] )
     return targets
 
   def get_features( self, idx):

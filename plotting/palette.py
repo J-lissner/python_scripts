@@ -10,6 +10,7 @@ class UniStuttgart:
     ... color=uniS.blue, ... etc.  
     """
     black       = '#000000'
+    white       = '#FFFFFF'
     blue        = '#004191'
     lightblue   = '#00beff'
     lblue       = '#00beff'

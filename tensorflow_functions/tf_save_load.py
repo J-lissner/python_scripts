@@ -6,7 +6,7 @@ import dill as pickle #import pickle
 import re
 import subprocess
 import sys
-from importlib import import_module 
+from importlib.util import spec_from_file_location, module_from_spec
 from zipfile import ZipFile
 
 """
@@ -293,9 +293,7 @@ class Loader():
         except:
           with open( '{}/model_name.pkl'.format( self.load_path), 'rb') as string_file:
             model_name = pickle.load( string_file)
-        model_code = '{}/custom_model'.format( self.load_path).replace('//','.') 
-        model_code = model_code.replace('/','.') 
-        model_code = getattr( import_module( model_code), model_name) 
+        model_code = getattr( self.import_model_code(), model_name) 
 
         args = self.get_args()
         kwargs = self.get_kwargs()
@@ -305,6 +303,27 @@ class Loader():
             model = model_code( *args, **kwargs )
         self.reload_weights( model)
         return model
+
+    def import_model_code( self):
+        """
+        import the saved 'custom_model.py' directly from its file location,
+        works with relative and absolute load paths (also outside of the cwd)
+        The module is registered under a name unique to its absolute path such that
+        multiple models can be loaded in the same session without overwriting each other
+        """
+        code_file = os.path.abspath( '{}/custom_model.py'.format( self.load_path) )
+        module_name = 'custom_model' + re.sub( r'\W', '_', os.path.dirname( code_file) )
+        if module_name in sys.modules:
+            return sys.modules[module_name]
+        spec = spec_from_file_location( module_name, code_file)
+        module = module_from_spec( spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module( module)
+        except:
+            del sys.modules[module_name]
+            raise
+        return module
 
     def reload_weights( self, model):
         """ reload the weights of the model, useful if the architecture changes

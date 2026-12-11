@@ -4,6 +4,7 @@ import matplotlib.font_manager as fm
 import matplotlib
 from matplotlib.legend_handler import HandlerBase
 from matplotlib.patches import Rectangle
+from matplotlib import font_manager as fm
 ## personal packages
 from palette import UniStuttgart as uniS
 
@@ -63,13 +64,31 @@ def rc_default( fontsize=11.7, ticksize=9, legend_fontsize=10.2, \
     default_params: dict
                     dictionary of set default parameters 
     """
-    default_params = dict() 
+    default_params = dict()
     ## Font and text specification
-    try:
-        uni_font = [ font for font in fm.findSystemFonts() if ('UniversforUniS65Bd-Regular.ttf' in font ) ][0]
-        default_params.update( { 'font.family':uni_font, 'text.usetex':use_tex } )
-    except:
-        print( 'Uni stuttgart font not installed, continuing with default font' )
+    #  With text.usetex the glyphs come from the pdflatex run, so the plots match
+    #  the pdflatex-built thesis (Computer Modern). Two traps, both hit before:
+    #  1) 'text.usetex' must NOT share an update() call with the font lookup. The
+    #     old version set both in one statement inside a try, so a failing lookup
+    #     skipped usetex too and dropped the plots to the DejaVu Sans default.
+    #  2) matplotlib.texmanager DOES read 'font.family' under usetex, but only
+    #     maps the four generic families: 'serif'->cmr, 'sans-serif'->cmss, ...
+    #     Anything else (a font name, or the .ttf path the old version passed)
+    #     is unrecognised and silently falls back to its 'serif' default -- which
+    #     is why the old machine produced Computer Modern Roman by accident.
+    #     Set it explicitly so the result does not depend on that fallback.
+    default_params.update( { 'text.usetex':use_tex } )   #set first, never guarded
+    if use_tex:
+        default_params.update( { 'font.family':'serif' } )   #-> cmr, matches the thesis
+    else:
+        #no LaTeX available/wanted -> fall back to the corporate font instead of DejaVu
+        try:
+            uni_files = [ f for f in fm.findSystemFonts() if 'UniversforUniS' in f ]
+            for f in uni_files:
+                fm.fontManager.addfont( f )
+            default_params.update( { 'font.family':'Univers for UniS 55 Roman' } )
+        except Exception as _err:
+            print( f'Uni Stuttgart font not available ({_err}), continuing with default font' )
     default_params.update( { 'font.size':fontsize} )
     default_params.update( { 'xtick.labelsize':ticksize, 'ytick.labelsize':ticksize } )
 
@@ -92,6 +111,7 @@ def rc_default( fontsize=11.7, ticksize=9, legend_fontsize=10.2, \
     default_params.update( {'axes.prop_cycle': plt.cycler('color', uniS.colorwheel) } ) 
     default_params.update( **kwargs)  #overwrite any setting by the specified kwargs
     ### default latex packages
+
     default_params.update( {'text.latex.preamble': r'\usepackage{amsfonts,amsmath,amssymb}' } )
     return default_params
 
@@ -286,9 +306,9 @@ def add_legend( ax, *legend_args, position='top right', opacity=0.8, **kwargs):
     Parameters:
     -----------
     ax:         plt.axes object
-                axes in which the legend should be added 
+                axes in which the legend should be added
     position:   string, default 'top right'
-                set the legend in a specified corner ( 'top/upper or bot/lower left/right', has a space in the string
+                set the legend in a specified corner ( 'top/upper or bot/lower left/right, mid mid', has a space in the string
                 A dictionary is also accepted, should contain the keys to specify the position
                 (prefered is 'loc' and 'bbox_to_anchor')
     opacity.    float, default 0.8
@@ -302,9 +322,9 @@ def add_legend( ax, *legend_args, position='top right', opacity=0.8, **kwargs):
     if not ax.get_legend_handles_labels()[1] and not kwargs:
         print( 'did not find any legend labels in plt_templates.add_legend(), returning...' )
         return #if there is nothing to put in the legend
-    defaults =  dict( handlelength=1.8, handletextpad=0.4, labelspacing=0.5, 
+    defaults =  dict( handlelength=1.8, handletextpad=0.4, labelspacing=0.5,
                       fancybox=False, #shadow=True,  #shadow and opacity dont mix well
-                      edgecolor=uniS.blue, facecolor=uniS.gray20, framealpha=opacity ) 
+                      edgecolor=uniS.blue, facecolor=uniS.gray20, framealpha=opacity )
     if isinstance( position, str):
         position = position.replace( '_', ' ' )
         if position == 'bot left' or position=='lower left':
@@ -315,11 +335,22 @@ def add_legend( ax, *legend_args, position='top right', opacity=0.8, **kwargs):
             defaults.update( dict( loc='upper right', bbox_to_anchor=(1.005, 1.015) )  )
         elif position == 'bot right' or position=='lower right':
             defaults.update( dict( loc='lower right', bbox_to_anchor=(1.005, -0.010) )  )
+        elif position == 'top mid' or position=='upper mid':
+            defaults.update( dict( loc='upper center', bbox_to_anchor=(0.5, 1.015) ) )
+        elif position == 'bot mid' or position=='lower mid':
+            defaults.update( dict( loc='lower center', bbox_to_anchor=(0.5, -0.010) ) )
+        elif position == 'mid left':
+            defaults.update( dict( loc='center left', bbox_to_anchor=(-0.01, 0.5) ) )
+        elif position == 'mid right':
+            defaults.update( dict( loc='center right', bbox_to_anchor=(1.005, 0.5) ) )
+        elif position in ['mid', 'mid mid']:
+            defaults.update( dict( loc='center', bbox_to_anchor=(0.5, 0.5) ) )
     elif isinstance( position, dict):
         defaults.update( position)
     else:
         print( "Non allowed argument for 'position' in 'add_legend', setting default (top right) ")
         defaults.update( dict( loc='lower left', bbox_to_anchor=(-0.01,-0.010) ) )
+
 
     style= {**defaults, **kwargs} #overwrites the defaults by the kwargs
     legend = ax.legend( *legend_args, **style)
